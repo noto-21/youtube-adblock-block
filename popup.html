@@ -2,14 +2,18 @@
 <html>
 <head>
     <meta charset="utf-8" />
-    <title>Adblock Refresh</title>
+    <title>YouTube Adblock-Block</title>
     <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-    <h1>Adblock Refresh</h1>
+    <h1>YouTube Adblock-Block</h1>
 
-    <div class="status" id="statusBox">
-        Loading...
+    <div class="status" id="statusBox">Loading...</div>
+
+    <div class="toggles">
+        <label><input type="checkbox" id="enabled"> Enabled</label>
+        <label><input type="checkbox" id="reloadOnAd"> Refresh when an ad plays</label>
+        <label><input type="checkbox" id="reloadOnWarning"> Refresh on adblock warning</label>
     </div>
 
     <div class="details" id="details"></div>

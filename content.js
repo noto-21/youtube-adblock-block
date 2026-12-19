@@ -1,182 +1,241 @@
-const ADBLOCK_TEXT = "Ad blockers violate YouTube's Terms of Service";
-
-let anyDetection = false;
-let reloadTriggered = false;
-
-const RELOAD_COOLDOWN_MS = 5000;
-const RELOAD_KEY = "yt_reload_cooldown_until";
-
-function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-
-// Check if the actual content is ready (even if paused)
-function isContentReady()
+(() =>
 {
-    const video = document.querySelector("video");
-    const player = document.querySelector("#movie_player");
+    "use strict";
 
-    if (!video || !player)
-        return false;
-    
-    // If the player itself says it's in an ad, content is NOT ready
-    if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting"))
-        return false;
+    if (window.__ytAdblockBlockLoaded)
+        return;
 
-    // If the video has loaded enough data and hasn't ended, it's "ready"
-    return video.readyState >= 2 && !video.ended;
-}
+    window.__ytAdblockBlockLoaded = true;
 
-function isAdShowing()
-{
-    const player = document.querySelector("#movie_player");
-    if (player && (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")))
-        return true;
+    // ---- Tunables -------------------------------------------------------
+    const POLL_MS           = 400;     // how often we check the page
+    const AD_STABLE_MS      = 700;     // ad must be visible this long before we act
+    const WARNING_STABLE_MS = 300;     // same for the adblock warning
+    const COOLDOWN_MS       = 5000;    // minimum gap between reloads
+    const MAX_RELOADS       = 3;       // loop guard: max reloads...
+    const RELOAD_WINDOW_MS  = 120000;  // ...within this window (per tab)
 
-    // Check for specific UI elements that only appear during ads
-    const hasSkipButton = !!document.querySelector(".ytp-ad-skip-button, .ytp-ad-preview-container");
-    const hasAdOverlay = !!document.querySelector(".ytp-ad-player-overlay, .ytd-ad-slot-renderer");
+    const GUARD_KEY  = "ytabb_reloads";
+    const RESUME_KEY = "ytabb_resume";
 
-    return hasSkipButton || hasAdOverlay;
-}
+    const WARNING_RE =
+        /ad\s*blockers?\s+(violate|are not allowed)|allow\s+youtube\s+ads|video player will be blocked/i;
 
-function hasAdblockWarning()
-{
-    // Only trigger if the warning text is actually visible on screen
-    const text = document.body?.innerText || "";
-    if (text.includes(ADBLOCK_TEXT))
+    // ---- State ----------------------------------------------------------
+    let settings = { enabled: true, reloadOnAd: true, reloadOnWarning: true };
+    let adSince = 0;
+    let warningSince = 0;
+    let reloading = false;
+
+    function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+    // ---- Settings -------------------------------------------------------
+    function applySettings(data)
     {
-        const dialog = document.querySelector("tp-yt-paper-dialog, ytd-enforcement-message-view-model");
-        
-        return !!(dialog && dialog.offsetHeight > 0);
+        settings.enabled         = data.enabled !== false;
+        settings.reloadOnAd      = data.reloadOnAd !== false;
+        settings.reloadOnWarning = data.reloadOnWarning !== false;
     }
 
-    return false;
-}
-
-function isWatchContext()
-{
-    // Must actually be on a watch page
-    if (location.pathname !== "/watch")
-        return false;
-
-    // Must have a real player
-    const player = document.querySelector("#movie_player");
-    if (!player)
-        return false;
-
-    // Must have an actual HTML5 video element
-    const video = player.querySelector("video");
-    if (!video)
-        return false;
-
-    return true;
-}
-
-async function triggerReload(type)
-{
-    // Only allow ad-triggered reloads on actual watch pages with video players
-    if (type === "ad" && !isWatchContext())
-        return;
-
-    // If content is ready and this is only an ad detection, do nothing
-    if (isContentReady() && type === "ad")
-        return;
-
-    anyDetection = true;
-
-    if (type === "adblock" || type === "ad")
+    try
     {
-        const now = Date.now();
-        const cooldownUntil = Number(sessionStorage.getItem(RELOAD_KEY) || "0");
+        chrome.storage.local.get(["enabled", "reloadOnAd", "reloadOnWarning"], applySettings);
 
-        if (now < cooldownUntil)
+        chrome.storage.onChanged.addListener(() =>
+        {
+            chrome.storage.local.get(["enabled", "reloadOnAd", "reloadOnWarning"], applySettings);
+        });
+    }
+    catch { /* extension context gone; nothing to do */ }
+
+    // ---- DOM helpers ----------------------------------------------------
+    function isVisible(el)
+    {
+        return !!el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
+    }
+
+    function getPlayer() { return document.querySelector("#movie_player, .html5-video-player"); }
+
+    function isWatchPage() { return location.pathname === "/watch"; }
+
+    function getVideoId() { return new URL(location.href).searchParams.get("v"); }
+
+    function isAdShowing()
+    {
+        const player = getPlayer();
+
+        if (!player)
+            return false;
+
+        // Most reliable signal: YouTube flags the player itself while an ad plays
+        if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting"))
+            return true;
+
+        // Fallback: visible ad-only UI inside the player
+        const adUi = player.querySelectorAll(
+            ".ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, " +
+            ".ytp-ad-preview-container, .ytp-ad-player-overlay-layout"
+        );
+
+        return Array.from(adUi).some(isVisible);
+    }
+
+    function hasAdblockWarning()
+    {
+        const candidates = document.querySelectorAll(
+            "ytd-enforcement-message-view-model, tp-yt-paper-dialog, #error-screen"
+        );
+
+        for (const el of candidates)
+        {
+            if (!isVisible(el))
+                continue;
+
+            // This element only exists for the enforcement popup
+            if (el.tagName === "YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL")
+                return true;
+
+            // Normalise curly apostrophes so wording changes don't break matching
+            const text = (el.textContent || "").replace(/[\u2018\u2019]/g, "'");
+
+            if (WARNING_RE.test(text))
+                return true;
+        }
+
+        return false;
+    }
+
+    // ---- Resume position ------------------------------------------------
+    // While real content (not an ad) is playing, remember where we are,
+    // so a refresh can drop the viewer back at the same spot.
+    function saveResumePoint()
+    {
+        const video = document.querySelector("video");
+        const id = getVideoId();
+
+        if (!video || !id || video.readyState < 2 || video.ended)
             return;
 
-        sessionStorage.setItem(
-            RELOAD_KEY,
-            String(now + RELOAD_COOLDOWN_MS)
-        );
+        if (video.currentTime < 5)
+            return;
+
+        try
+        {
+            sessionStorage.setItem(RESUME_KEY, JSON.stringify({ v: id, t: Math.floor(video.currentTime) }));
+        }
+        catch { }
     }
 
-    if ((type === "adblock" || type === "ad") && !reloadTriggered)
+    function reloadPage()
     {
-        reloadTriggered = true;
+        try
+        {
+            const id = getVideoId();
+            const saved = JSON.parse(sessionStorage.getItem(RESUME_KEY) || "null");
 
-        const storage = await chrome.storage.local.get([
-            "refreshCount",
-            "adRefreshes",
-            "warningRefreshes"
-        ]);
-
-        const refreshCount = storage.refreshCount || 0;
-        const adRefreshes = storage.adRefreshes || 0;
-        const warningRefreshes = storage.warningRefreshes || 0;
-
-        await chrome.storage.local.set({
-            lastEvent: type,
-            lastDetectedAt: new Date().toLocaleString(),
-            refreshCount: refreshCount + 1,
-            adRefreshes: type === "ad"
-                ? adRefreshes + 1
-                : adRefreshes,
-            warningRefreshes: type === "adblock"
-                ? warningRefreshes + 1
-                : warningRefreshes
-        });
-
-        chrome.runtime.sendMessage({
-            type: "EVENT_DETECTED",
-            event: type
-        });
-
-        await sleep(350);
+            if (id && saved && saved.v === id && saved.t > 5)
+            {
+                const url = new URL(location.href);
+                url.searchParams.set("t", saved.t + "s");
+                location.replace(url.href);
+                return;
+            }
+        }
+        catch { }
 
         location.reload();
     }
-}
 
-let adStableTimer = null;
-let adblockStableTimer = null;
+    // ---- Loop guard -----------------------------------------------------
+    function reloadAllowed()
+    {
+        const now = Date.now();
+        let list = [];
 
-function scheduleAdReload()
-{
-    if (adStableTimer) return;
+        try { list = JSON.parse(sessionStorage.getItem(GUARD_KEY) || "[]"); } catch { }
 
-    adStableTimer = setTimeout(() => {
-        adStableTimer = null;
-        if (isWatchContext() && isAdShowing()) triggerReload("ad");
-    }, 800);
-}
+        list = list.filter(t => now - t < RELOAD_WINDOW_MS);
 
-function scheduleAdblockReload()
-{
-    if (adblockStableTimer) return;
+        if (list.length && now - list[list.length - 1] < COOLDOWN_MS)
+            return false;
 
-    adblockStableTimer = setTimeout(() => {
-        adblockStableTimer = null;
-        if (hasAdblockWarning()) triggerReload("adblock");
-    }, 500);
-}
+        if (list.length >= MAX_RELOADS)
+            return false;
 
-function startObserver()
-{
-    const observer = new MutationObserver(() => {
-        // If content is ready and no ad is obstructing it, stay quiet
-        if (isContentReady() && !isAdShowing() && !hasAdblockWarning())
+        list.push(now);
+
+        try { sessionStorage.setItem(GUARD_KEY, JSON.stringify(list)); } catch { }
+
+        return true;
+    }
+
+    // ---- Action ---------------------------------------------------------
+    async function triggerReload(type)
+    {
+        if (reloading || !reloadAllowed())
             return;
 
-        if (hasAdblockWarning())
-            scheduleAdblockReload();
+        reloading = true;
 
-        if (isWatchContext() && isAdShowing())
-            scheduleAdReload();
+        // Ask the service worker to record stats; don't wait forever
+        try
+        {
+            await Promise.race([
+                chrome.runtime.sendMessage({ type: "EVENT_DETECTED", event: type }),
+                sleep(1000)
+            ]);
+        }
+        catch { }
+
+        await sleep(150);
+        reloadPage();
+    }
+
+    // ---- Main loop ------------------------------------------------------
+    function tick()
+    {
+        if (!settings.enabled || reloading)
+            return;
+
+        const now = Date.now();
+
+        const warning = settings.reloadOnWarning && hasAdblockWarning();
+        const ad = settings.reloadOnAd && isWatchPage() && isAdShowing();
+
+        if (warning)
+        {
+            warningSince = warningSince || now;
+
+            if (now - warningSince >= WARNING_STABLE_MS)
+                triggerReload("adblock");
+
+            return;
+        }
+
+        warningSince = 0;
+
+        if (ad)
+        {
+            adSince = adSince || now;
+
+            if (now - adSince >= AD_STABLE_MS)
+                triggerReload("ad");
+
+            return;
+        }
+
+        adSince = 0;
+
+        if (isWatchPage())
+            saveResumePoint();
+    }
+
+    // YouTube is a single-page app: reset timers when navigating between videos
+    document.addEventListener("yt-navigate-start", () =>
+    {
+        adSince = 0;
+        warningSince = 0;
     });
 
-    observer.observe(document.documentElement, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["class"]
-    });
-}
-
-startObserver();
+    setInterval(tick, POLL_MS);
+})();

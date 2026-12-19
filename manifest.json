@@ -1,10 +1,10 @@
 {
 	"manifest_version": 3,
 	"name": "YouTube Adblock-Block",
-	"version": "2.0",
-	"description": "Detects YouTube ads or the adblock warning, and refreshes the page.",
+	"version": "3.0",
+	"description": "Detects YouTube ads or the adblock warning, and refreshes the page (resuming where you were).",
 	"permissions": ["storage"],
-	"host_permissions": ["*://www.youtube.com/*"],
+	"host_permissions": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
 	"background": {
 		"service_worker": "service_worker.js"
 	},
@@ -14,9 +14,9 @@
 	},
 	"content_scripts": [
 		{
-			"matches": ["*://www.youtube.com/*"],
+			"matches": ["https://www.youtube.com/*", "https://m.youtube.com/*"],
 			"js": ["content.js"],
-			"run_at": "document_idle"
+			"run_at": "document_start"
 		}
 	]
 }

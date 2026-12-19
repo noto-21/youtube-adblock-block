@@ -2,7 +2,7 @@ body
 {
     font-family: Arial, sans-serif;
     padding: 12px;
-    width: 280px;
+    width: 300px;
     margin: 0;
 }
 
@@ -19,6 +19,22 @@ h1
     background: #eef6ee;
     border: 1px solid #cfe3cf;
     font-weight: bold;
+    margin-bottom: 12px;
+}
+
+.status.off
+{
+    background: #f3f3f3;
+    border-color: #ddd;
+    color: #666;
+}
+
+.toggles
+{
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
     margin-bottom: 12px;
 }
 
